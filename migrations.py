@@ -584,3 +584,381 @@ def fix_consumable_logs_not_enforcing_foreign_key(conn):
         cursor.execute(sql)
 
 
+def quote_identifier(identifier: str) -> str:
+    """
+    Safely quote a SQLite table, trigger, view, or column name.
+    """
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def add_po_id_column_in_consumable_logs(conn: sqlite3.Connection) -> None:
+    """
+    Rebuilds ConsumableLogs with an optional POid foreign-key column.
+
+    Existing records receive POid = NULL.
+    """
+
+    cursor = conn.cursor()
+
+    # Make the migration idempotent. If POid already exists, there is
+    # nothing to do.
+    cursor.execute("PRAGMA table_info(ConsumableLogs);")
+    existing_columns = {
+        row[1] for row in cursor.fetchall()
+    }
+
+    if "POid" in existing_columns:
+        return
+
+    # Save all existing triggers and views so they can be recreated after
+    # the table has been rebuilt.
+    cursor.execute("""
+        SELECT name, sql
+        FROM sqlite_master
+        WHERE type = 'trigger'
+          AND sql IS NOT NULL;
+    """)
+    triggers = cursor.fetchall()
+
+    cursor.execute("""
+        SELECT name, sql
+        FROM sqlite_master
+        WHERE type = 'view'
+          AND sql IS NOT NULL;
+    """)
+    views = cursor.fetchall()
+
+    # Remove a temporary table left behind by a previous failed migration.
+    cursor.execute("DROP TABLE IF EXISTS ConsumableLogs_new;")
+
+    # Drop triggers first.
+    for name, _sql in triggers:
+        cursor.execute(
+            f"DROP TRIGGER IF EXISTS {quote_identifier(name)};"
+        )
+
+    # Drop views.
+    for name, _sql in views:
+        cursor.execute(
+            f"DROP VIEW IF EXISTS {quote_identifier(name)};"
+        )
+
+    # Create the replacement table.
+    cursor.execute("""
+        CREATE TABLE ConsumableLogs_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+            ProductName TEXT NOT NULL,
+
+            CertifiedValue TEXT NOT NULL
+                CHECK (CertifiedValue != ''),
+
+            CertificationDate TEXT NOT NULL
+                CHECK (
+                    (
+                        CertificationDate GLOB
+                            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        AND CertificationDate = date(CertificationDate)
+                    )
+                    OR CertificationDate IN (
+                        'Not Set',
+                        'Missing',
+                        'Unknown'
+                    )
+                ),
+
+            LOT TEXT NOT NULL
+                CHECK (LOT != ''),
+
+            CoaFilePath TEXT NOT NULL
+                CHECK (CoaFilePath != ''),
+
+            Quantity INTEGER NOT NULL
+                CHECK (Quantity = 1),
+
+            DateReceived TEXT NOT NULL
+                CHECK (
+                    (
+                        DateReceived GLOB
+                            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        AND DateReceived = date(DateReceived)
+                    )
+                    OR DateReceived = 'Unknown'
+                ),
+
+            ReceivedInitials TEXT NOT NULL
+                CHECK (ReceivedInitials != ''),
+
+            ExpiryDate TEXT NOT NULL
+                CHECK (
+                    (
+                        ExpiryDate GLOB
+                            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        AND ExpiryDate = date(ExpiryDate)
+                    )
+                    OR ExpiryDate IN (
+                        'Missing',
+                        'Unknown'
+                    )
+                ),
+
+            DateOpened TEXT
+                CHECK (
+                    DateOpened = ''
+                    OR (
+                        DateOpened GLOB
+                            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        AND DateOpened = date(DateOpened)
+                    )
+                ),
+
+            OpenedInitials TEXT
+                CHECK (
+                    (
+                        OpenedInitials = ''
+                        AND DateOpened = ''
+                    )
+                    OR (
+                        OpenedInitials != ''
+                        AND DateOpened != ''
+                    )
+                ),
+
+            DateFinished TEXT
+                CHECK (
+                    DateFinished = ''
+                    OR (
+                        DateFinished GLOB
+                            '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        AND DateFinished = date(DateFinished)
+                    )
+                ),
+
+            FinishedInitials TEXT
+                CHECK (
+                    (
+                        FinishedInitials = ''
+                        AND DateFinished = ''
+                    )
+                    OR (
+                        FinishedInitials != ''
+                        AND DateFinished != ''
+                    )
+                ),
+
+            PONumber TEXT NOT NULL
+                CHECK (PONumber != ''),
+
+            Comments TEXT DEFAULT '',
+
+            VendorID INTEGER NOT NULL,
+
+            -- Optional foreign-key reference.
+            -- Existing rows will receive NULL.
+            POid INTEGER NULL,
+
+            -- Lifecycle state consistency.
+            CHECK (
+                (
+                    DateOpened = ''
+                    AND DateFinished = ''
+                )
+                OR (
+                    DateOpened != ''
+                    AND DateFinished = ''
+                )
+                OR (
+                    DateOpened != ''
+                    AND DateFinished != ''
+                )
+            ),
+
+            FOREIGN KEY (VendorID)
+                REFERENCES ProductVendorDetails(id)
+                ON DELETE RESTRICT,
+
+            FOREIGN KEY (POid)
+                REFERENCES Pending(id)
+                ON DELETE SET NULL,
+
+            FOREIGN KEY (ProductName)
+                REFERENCES Products(ProductName)
+                ON DELETE RESTRICT
+        ) STRICT;
+    """)
+
+    # Copy the existing data explicitly.
+    #
+    # POid is not present in the old table, so existing records receive
+    # NULL for the new optional foreign-key column.
+    cursor.execute("""
+        INSERT INTO ConsumableLogs_new (
+            id,
+            ProductName,
+            CertifiedValue,
+            CertificationDate,
+            LOT,
+            CoaFilePath,
+            Quantity,
+            DateReceived,
+            ReceivedInitials,
+            ExpiryDate,
+            DateOpened,
+            OpenedInitials,
+            DateFinished,
+            FinishedInitials,
+            PONumber,
+            Comments,
+            VendorID,
+            POid
+        )
+        SELECT
+            id,
+            ProductName,
+            CertifiedValue,
+            CertificationDate,
+            LOT,
+            CoaFilePath,
+            Quantity,
+            DateReceived,
+            ReceivedInitials,
+            ExpiryDate,
+            DateOpened,
+            OpenedInitials,
+            DateFinished,
+            FinishedInitials,
+            PONumber,
+            Comments,
+            VendorID,
+            NULL
+        FROM ConsumableLogs;
+    """)
+
+    # Replace the old table.
+    cursor.execute("DROP TABLE ConsumableLogs;")
+
+    cursor.execute("""
+        ALTER TABLE ConsumableLogs_new
+        RENAME TO ConsumableLogs;
+    """)
+
+    # Restore views.
+    for _name, sql in views:
+        cursor.execute(sql)
+
+    # Restore triggers.
+    for _name, sql in triggers:
+        cursor.execute(sql)
+
+    # Optional but useful index for joins and foreign-key operations.
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS
+            idx_ConsumableLogs_POid
+        ON ConsumableLogs(POid);
+    """)
+
+
+
+
+
+def add_po_id_column_in_non_cons(conn):
+    cursor = conn.cursor()
+
+    # 1. Fetch triggers referencing Products
+    cursor.execute("""
+        SELECT name, sql FROM sqlite_master
+        WHERE type='trigger';
+    """)
+    triggers = cursor.fetchall()
+
+    # 2. Fetch views referencing Products
+    cursor.execute("""
+        SELECT name, sql FROM sqlite_master
+        WHERE type='view';
+    """)
+    views = cursor.fetchall()
+
+    # 3. Drop triggers
+    for name, _ in triggers:
+        cursor.execute(f"DROP TRIGGER IF EXISTS {name};")
+
+    # 4. Drop views
+    for name, _ in views:
+        cursor.execute(f"DROP VIEW IF EXISTS {name};")
+
+    # ---------- Non-consumable logs ----------
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS NonConsumableLogs_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ProductName TEXT NOT NULL,
+
+            Quantity INTEGER NOT NULL
+                CHECK (Quantity > 0),
+
+            Date TEXT NOT NULL
+                CHECK (
+                    Date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                    AND Date = date(Date)
+                ),
+
+            Initials TEXT NOT NULL
+                CHECK (length(Initials) BETWEEN 2 AND 5),
+
+            ActionType TEXT NOT NULL
+                CHECK (
+                    ActionType IN ('Received', 'Opened')
+                ),
+            PONumber TEXT NOT NULL CHECK (ActionType = 'Opened' OR PONumber != ''),
+            Comments TEXT DEFAULT '',
+            VendorID TEXT,
+            POid INTEGER NULL,
+            FOREIGN KEY (VendorID) REFERENCES ProductVendorDetails(id) ON DELETE RESTRICT,
+            FOREIGN KEY (POid) REFERENCES Pending(id) ON DELETE SET NULL,
+            FOREIGN KEY (ProductName)
+                REFERENCES Products(ProductName)
+                ON DELETE RESTRICT
+        ) STRICT;
+    """)
+
+    cursor.execute("""
+        INSERT INTO NonConsumableLogs_new (
+            id,
+            ProductName,
+            Quantity,
+            Date,
+            Initials,
+            ActionType,
+            PONumber,
+            Comments,
+            VendorID,
+            POid
+        )
+        SELECT
+            id,
+            ProductName,
+            Quantity,
+            Date,
+            Initials,
+            ActionType,
+            PONumber,
+            Comments,
+            VendorID,
+            NULL
+        FROM NonConsumableLogs;
+    """)
+    
+    # 7. Drop old table
+    cursor.execute("DROP TABLE NonConsumableLogs;")
+
+    # 8. Rename new table
+    cursor.execute("ALTER TABLE NonConsumableLogs_new RENAME TO NonConsumableLogs;")
+
+    # 9. Restore views
+    for name, sql in views:
+        cursor.execute(sql)
+
+    # 10. Restore triggers
+    for name, sql in triggers:
+        cursor.execute(sql)
+
+

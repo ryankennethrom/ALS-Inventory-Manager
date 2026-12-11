@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, font
+from tkinter import ttk, font, simpledialog
 import tkinter.font as tkfont
 import DB
 from RelationInterface import RelationInterface
@@ -20,6 +20,10 @@ from datetime import date
 from openpyxl import load_workbook
 from exporter import TemplateExporter
 from Application import Application
+from admin_password_hash import get_admin_password_hash, verify_admin_password
+import math
+import tkinter as tk
+from tkinter import ttk
 
 def generate_code(length=5):
     chars = string.ascii_uppercase + string.digits
@@ -32,9 +36,10 @@ def generate_random_name(length=6):
     return f"PROD-{random_part}"
 
 class RelationWidget(ttk.LabelFrame):
-    def __init__(self, master, relation_interface, add_item_title="Add A New Item", filter_results_color="#ADD8E6", labels=[], min_width=400, no_export=False, min_height=200, is_view=False, exclude_fields_on_update=[], exclude_fields_on_show=[], exclude_fields_on_create=[], title="Table", padding=10, **kwargs):
+    def __init__(self, master, relation_interface, add_item_title="Add A New Item", filter_results_color="#ADD8E6", labels=[], min_width=400, no_export=False, min_height=200, is_view=False, exclude_fields_on_update=[], exclude_fields_on_show=[], exclude_fields_on_create=[], title="Table", padding=10, is_admin_protected=False, **kwargs):
         super().__init__(master, text=title, padding=padding, **kwargs)
         self.title=title
+        self.is_admin_protected = is_admin_protected
         self.relation = relation_interface
         self.all_columns = DB.get_columns(self.relation.relation_name, self.relation.db_path)
         self.all_column_types = DB.get_column_types(self.relation.relation_name, self.relation.db_path)
@@ -58,6 +63,7 @@ class RelationWidget(ttk.LabelFrame):
         self.add_item_button = None
         self.update_item_button = None
         self.add_button = None
+        self.delete_button = None
         self.add_entries = None
         self.update_entries = None
         self.export_results_button = None
@@ -109,6 +115,91 @@ class RelationWidget(ttk.LabelFrame):
         self.relation.on_search_field_changed("")
         self.relation.set_current_filters_as_inactive()
         self.relation.set_current_filters_as_default()
+    
+    def autosize_treeview_columns(self):
+        # Use the same font as the Treeview
+        tree_font = tkfont.nametofont("TkDefaultFont")
+
+        # Extra space for Treeview padding and a small margin
+        extra_width = 24
+
+        for column in self.show_columns:
+            # Start with the heading width
+            heading_text = self.tree.heading(column, "text")
+            longest_width = tree_font.measure(str(heading_text))
+
+            # Find the column's position in each row
+            column_index = self.show_columns.index(column)
+
+            # Measure every displayed value in this column
+            for item_id in self.tree.get_children(""):
+                values = self.tree.item(item_id, "values")
+
+                if column_index < len(values):
+                    value = values[column_index]
+                    value_width = tree_font.measure(str(value))
+                    longest_width = max(longest_width, value_width)
+
+            # Prevent extremely wide columns
+            width = min(longest_width + extra_width, 500)
+
+            self.tree.column(
+                column,
+                width=width,
+                minwidth=40,
+                stretch=False,
+            )
+
+    def _authorize_write(self, parent):
+        """Require an admin password immediately before a protected UI write."""
+        if not self.is_admin_protected:
+            return True
+
+        try:
+            if not get_admin_password_hash():
+                messagebox.showerror(
+                    "Admin Password Required",
+                    "Admin protection is enabled, but no admin password is set. "
+                    "Set one in Settings before making changes.",
+                    parent=parent,
+                )
+                return False
+        except OSError:
+            messagebox.showerror(
+                "Admin Password Error",
+                "The admin password hash could not be read. Changes were not saved.",
+                parent=parent,
+            )
+            return False
+
+        password = simpledialog.askstring(
+            "Admin Password",
+            "Enter the admin password to confirm this change:",
+            show="*",
+            parent=parent,
+        )
+        if password is None:
+            return False  # Cancel or closed dialog; do not save anything.
+
+        try:
+            authorized = verify_admin_password(password)
+        except OSError:
+            messagebox.showerror(
+                "Admin Password Error",
+                "The admin password could not be verified. Changes were not saved.",
+                parent=parent,
+            )
+            return False
+
+        if not authorized:
+            messagebox.showerror(
+                "Incorrect Password",
+                "The admin password is incorrect. Changes were not saved.",
+                parent=parent,
+            )
+            return False
+
+        return True
 
     def confirm_delete(self, parent, on_delete):
         code = generate_code()
@@ -128,10 +219,12 @@ class RelationWidget(ttk.LabelFrame):
 
         def check_code():
             if entry.get() == code:
+                if not self._authorize_write(popup):
+                    return
                 popup.destroy()
                 on_delete()
             else:
-                messagebox.showerror("Error", "Incorrect code. Try again.")
+                messagebox.showerror("Error", "Incorrect code. Try again.", parent=popup)
 
         ok_button = tk.Button(popup, text="Confirm", command=check_code)
         ok_button.pack(pady=10)
@@ -219,12 +312,23 @@ class RelationWidget(ttk.LabelFrame):
         self.tree_scroll_y.config(command=self.tree.yview)
         self.tree_scroll_x.config(command=self.tree.xview)
 
-        for i in range(len(self.show_columns)-1):
-            col = self.show_columns[i]
+        for col in self.show_columns:
             self.tree.heading(col, text=col, anchor="w")
-            self.tree.column(col, stretch=False)
+
+            self.tree.column(
+                col,
+                width=150,       # Adjust as appropriate
+                minwidth=80,
+                stretch=False,   # Important: lets the horizontal scrollbar operate
+                anchor="w",
+            )
         self.tree.heading(self.show_columns[-1], text=self.show_columns[-1], anchor="w")
-        self.tree.column(self.show_columns[-1], stretch=True)
+        self.tree.column(
+        self.show_columns[-1],
+            width=150,
+            minwidth=80,
+            stretch=False,
+        )
 
         self.results_number = tk.Label(self, text=f"Results : {len(self.relation.curr_results)}", anchor="w")
         self.results_number.grid(row=2, column=0, columnspan=2, sticky="ew", padx=5, pady=0) 
@@ -234,7 +338,11 @@ class RelationWidget(ttk.LabelFrame):
         if not self.is_view:
             self.add_button = ttk.Button(self.button_frame, text="Add", command=lambda *_:(self.add({"ProductName":self.search_entry.get()})))
             self.add_button.pack(side=tk.LEFT, padx=5)
-            ttk.Button(self.button_frame, text="Delete", command=self.delete).pack(side=tk.LEFT, padx=5)
+            # Keep a reference so the toolbar Delete action can be invoked and tested.
+            self.delete_button = ttk.Button(
+                self.button_frame, text="Delete", command=self.delete
+            )
+            self.delete_button.pack(side=tk.LEFT, padx=5)
             self.tree.bind("<Double-1>", self.on_double_click)
             self.tree.bind("<<TreeviewSelect>>", self.on_single_click)
         if not self.no_export:
@@ -451,7 +559,7 @@ class RelationWidget(ttk.LabelFrame):
             if "Attempt to use emergency supplies." in short and on_emergency_callback:
                 on_emergency_callback()
                 DB.run_with_disabled_emergency_lock(DB.PATH, self.update_item_button.invoke, None, None)
-
+     
     def create_advanced_search_widgets(self, frame, columns, column_types):
         row = 0
         widgets = {}
@@ -708,6 +816,7 @@ class RelationWidget(ttk.LabelFrame):
 
         self.results_number.configure(text=f"Results : {len(self.relation.curr_results)}")
         self.configure(text=f"{self.title} {" ".join(widget_status)}") 
+        self.autosize_treeview_columns()
 
     def on_double_click(self, event):
         selected_item = self.tree.focus()  # get selected item ID
@@ -806,6 +915,166 @@ class RelationWidget(ttk.LabelFrame):
     def open_update_popup(self, item_index, data):
         if self.popup is not None and self.popup.winfo_exists():
             return
+
+        self.popup = self.create_popup(title=self.get_update_item_title())
+
+        frame = ttk.Frame(self.popup, padding=20)
+        frame.pack(fill="both", expand=True)
+
+        entries = {}
+        update_widgets = {}
+
+        # Only fields that will actually receive an Entry widget
+        editable_fields = [
+            col for col in data.keys()
+            if col not in self.exclude_fields_on_update
+        ]
+
+        field_count = len(editable_fields)
+
+        if field_count == 0:
+            pairs_per_row = 1
+        else:
+            # Makes the layout as square as possible.
+            # 25 fields -> 5 columns x 5 rows
+            pairs_per_row = math.ceil(math.sqrt(field_count))
+
+        number_of_rows = math.ceil(field_count / pairs_per_row)
+
+        # Configure the entry columns to expand if the popup is resized
+        for pair_column in range(pairs_per_row):
+            entry_column = pair_column * 2 + 1
+            frame.grid_columnconfigure(entry_column, weight=1)
+
+        for field_index, col in enumerate(editable_fields):
+            pair_row = field_index // pairs_per_row
+            pair_column = field_index % pairs_per_row
+
+            label_column = pair_column * 2
+            entry_column = label_column + 1
+
+            label = ttk.Label(frame, text=f"{col}:")
+            label.grid(
+                row=pair_row,
+                column=label_column,
+                sticky="e",
+                padx=(8, 3),
+                pady=4,
+            )
+
+            entry = ttk.Entry(frame, width=20)
+            entry.grid(
+                row=pair_row,
+                column=entry_column,
+                sticky="ew",
+                padx=(0, 8),
+                pady=4,
+            )
+
+            value = data[col]
+            entry.insert(0, "" if value is None else str(value))
+
+            entries[col] = entry
+
+            update_widgets[col] = {
+                "Label": label,
+                "Entry": entry,
+            }
+
+            attach_helper(
+                self.master,
+                col,
+                entry,
+                self.relation.db_path,
+                self.labels,
+                self.all_columns,
+                self.all_column_types,
+            )
+
+        self.update_widgets = update_widgets
+        self.update_entries = entries
+
+        def save_changes(event=None):
+            if not self._authorize_write(self.popup):
+                return
+
+            new_data = {
+                col: entries[col].get()
+                for col in data.keys()
+                if col in entries
+            }
+
+            result = run_with_error_handling(
+                self.popup,
+                self.relation.on_item_updated,
+                item_index,
+                new_data,
+            )
+
+            if result["status"] == "Ok":
+                self.update_table()
+                self.popup.destroy()
+
+        def delete_item():
+            self.confirm_delete(
+                self.popup,
+                lambda: self.delete_item(item_index),
+            )
+
+        # Buttons appear below the field grid
+        btn_frame = ttk.Frame(frame)
+        btn_frame.grid(
+            row=number_of_rows,
+            column=0,
+            columnspan=pairs_per_row * 2,
+            pady=(20, 0),
+        )
+
+        btn_width = 12
+
+        update_btn = ttk.Button(
+            btn_frame,
+            text="Update",
+            width=btn_width,
+            command=save_changes,
+        )
+
+        delete_btn = ttk.Button(
+            btn_frame,
+            text="Delete",
+            width=btn_width,
+            command=delete_item,
+        )
+
+        self.on_update_delete_button = delete_btn
+        self.update_item_button = update_btn
+
+        update_btn.pack(side="left")
+        delete_btn.pack(side="left", padx=(5, 0))
+
+        # Center the popup over the parent
+        self.popup.update_idletasks()
+
+        x = (
+            self.winfo_rootx()
+            + (self.winfo_width() // 2)
+            - (self.popup.winfo_width() // 2)
+        )
+
+        y = (
+            self.winfo_rooty()
+            + (self.winfo_height() // 2)
+            - (self.popup.winfo_height() // 2)
+        )
+
+        self.popup.geometry(f"+{x}+{y}")
+
+        self.popup.deiconify()
+        self.hold_popup(self.popup)
+
+    def open_update_popup_old(self, item_index, data):
+        if self.popup is not None and self.popup.winfo_exists():
+            return
         self.popup = self.create_popup(title=self.get_update_item_title())
 
         frame = ttk.Frame(self.popup, padding=20)
@@ -820,7 +1089,8 @@ class RelationWidget(ttk.LabelFrame):
             label.grid(row=i, column=0, sticky="e", pady=2)
             entry = ttk.Entry(frame)
             entry.grid(row=i, column=1, pady=2, padx=5)
-            entry.insert(0, data[col])  # pre-fill current value
+            value = data[col]
+            entry.insert(0, "" if value is None else str(value))
             entries[col] = entry
             
             update_widgets[col] = {"Label":label, "Entry":entry}
@@ -830,15 +1100,19 @@ class RelationWidget(ttk.LabelFrame):
         self.update_entries = entries
 
         def save_changes(event=None):
+            if not self._authorize_write(self.popup):
+                return
             new_data = {col: entries[col].get() for col in data.keys() if col in entries}
             selected_index = item_index
             result = run_with_error_handling(self.popup, self.relation.on_item_updated, selected_index, new_data)
-            self.update_table()
-            self.popup.destroy()
+            if result["status"] == "Ok":
+                self.update_table()
+                self.popup.destroy()
 
         def delete_item():
-            self.delete_item(item_index)
-            self.confirm_delete(self.popup, on_delete)
+            # Confirm first; deletion happens only after the code and (if
+            # enabled) the administrator password have been accepted.
+            self.confirm_delete(self.popup, lambda: self.delete_item(item_index))
         
         # Create an inner frame to hold both buttons
         btn_frame = ttk.Frame(frame)
@@ -919,6 +1193,8 @@ class RelationWidget(ttk.LabelFrame):
         self.add_widgets = add_widgets
 
         def save_item(event=None):
+            if not self._authorize_write(self.popup):
+                return
             details = {col: entries[col].get() for col in self.create_item_columns}
             result = run_with_error_handling(self.popup, self.relation.on_create_item_clicked, details)
             if result["status"] == "Ok":
@@ -957,18 +1233,30 @@ class RelationWidget(ttk.LabelFrame):
         self.update_item_button.invoke()
 
     def delete(self):
+        """Toolbar Delete: require confirmation and admin authorization before writing."""
+        selected = tuple(self.tree.selection())
+        if not selected:
+            return
+
         def on_delete():
-            selected = self.tree.selection()
-            if not selected:
-                return
+            # confirm_delete checks the confirmation code and calls
+            # _authorize_write() when is_admin_protected=True, before
+            # invoking this callback. Do not delete anything before then.
             indexes = []
             for item in selected:
-                index = self.tree.index(item)
-                indexes.append(index)
+                if not self.tree.exists(item):
+                    messagebox.showerror(
+                        "Delete Error",
+                        "The selection has changed. Please try deleting again.",
+                        parent=self,
+                    )
+                    return
+                indexes.append(self.tree.index(item))
 
-            indexes.sort(reverse=True)
-            for index in indexes:
-                run_with_error_handling(self.master, self.relation.on_item_delete_clicked, index)
+            for index in sorted(indexes, reverse=True):
+                run_with_error_handling(
+                    self.master, self.relation.on_item_delete_clicked, index
+                )
             self.update_table()
 
         self.confirm_delete(self, on_delete)

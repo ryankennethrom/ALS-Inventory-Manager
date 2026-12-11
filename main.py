@@ -27,6 +27,8 @@ from titled_grids_builder import TitledGridsBuilder
 from override_utils import override_object_function
 from stock_verify_action import StockVerifyAction
 from settings_tab import Settings
+from PendingMVC.Pending import PendingOrders
+from VendorsMVC.Vendors import Vendors
 
 def create_consumables_table(parent):
         def create_item_quantity_times(obj, details: dict):
@@ -168,9 +170,10 @@ if __name__ == "__main__":
     DB.init_db(db_path)
     DB.migrate(db_path)
     DB.add_column(db_path, "NonconsumableLogs", "Comments", "TEXT", default="''")
-    
     if Application.should_send_monthly_email():
-        DB.try_catch_monthly_email_turn(None, on_catch=lambda *_: Application.send_monthly_report())
+        def on_catch():
+            Application.send_monthly_report_delegated()
+        DB.try_catch_monthly_email_turn(None, on_catch=on_catch)
     
     Application.DatabasePath = db_path
 
@@ -198,7 +201,8 @@ if __name__ == "__main__":
             exclude_fields_on_update=["CreatedDateTime"],
             exclude_fields_on_create=["id", "CreatedDateTime"],
             title="Non-consumable Logs",
-            labels=["Logs", "Nonconsumables Only"]
+            labels=["Logs", "Nonconsumables Only"],
+            is_admin_protected=True
         )
         
         non_cons_widg.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
@@ -227,32 +231,6 @@ if __name__ == "__main__":
                     obj.on_create_item_clicked_original(details)
                 obj.curr_results = obj.on_search_clicked()
 
-        if False:
-            # ---------- RelationInterface instances ----------
-            consumables = RelationInterface(
-                relation_name="ConsumableLogs",
-                default_search_text="",
-                simple_search_field="ProductName",
-                order_by="DateReceived DESC, id DESC",
-                db_path=db_path
-            )
-            consumables.on_create_item_clicked_original = consumables.on_create_item_clicked
-
-            
-            consumables.on_create_item_clicked = types.MethodType(create_item_quantity_times, consumables)
-
-            # ---------- InventoryTable widgets ----------
-            cons_widg = RelationWidget(
-                root,
-                consumables,
-                exclude_fields_on_update=["CreatedDateTime"],
-                exclude_fields_on_create=["id", "CreatedDateTime"],
-                title="Consumable Logs",
-                labels=["Logs", "Consumables Only"]
-            )
-
-            cons_widg.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
-
         widg_builder = RelationWidgetBuilder()
 
         cons_widget = (
@@ -268,6 +246,7 @@ if __name__ == "__main__":
                             .labels(["Logs", "Consumables Only"])
                             .parent(root)
                             .no_export()
+                            .is_admin_protected()
                             .build()
         )
 
@@ -308,6 +287,7 @@ if __name__ == "__main__":
                             .title("Products")
                             .labels(["Products"])
                             .parent(left_frame)
+                            .is_admin_protected()
                             .build()
         )
 
@@ -321,6 +301,7 @@ if __name__ == "__main__":
                 .exclude_fields_on_create(["id"])
                 .exclude_fields_on_update(["id"])
                 .parent(right_frame)
+                .is_admin_protected()
                 .build()
         )
         products_widget.search_original = products_widget.search
@@ -733,8 +714,17 @@ if __name__ == "__main__":
                 build_available_cons_actions(product_name, barcode)
 
             receive_action = StockVerifyAction(db_path, product_name, non_consumables_widget, consumables_widget, button_widgets, frequency=frequency, action_type="Receive")
-            
-            override_object_function(receive_action, "action", lambda self: receive_cons(product_name, barcode))
+
+            def recommend_po_before_receive():
+                response = PendingOrders().get_po_recommendations(product_name)
+
+                if response["Response"] == "Log with No PO reference":
+                    pass
+                elif response["Response"] == "PO selected":
+                    pending_id = response["PendingId"]
+                receive_cons(product_name, barcode)
+
+            override_object_function(receive_action, "action", lambda self: recommend_po_before_receive())
 
             verify_action = StockVerifyAction(db_path, product_name, non_consumables_widget, consumables_widget, button_widgets, frequency=frequency)
 
@@ -803,7 +793,40 @@ if __name__ == "__main__":
                     non_consumables_widget.popup.bind("<Destroy>", lambda *_: rebuild())
 
             receive_action = StockVerifyAction(db_path, product_name, non_consumables_widget, consumables_widget, button_widgets, frequency=frequency, action_type="Receive")
-            override_object_function(receive_action, "action", lambda self: (receive_non_cons(product_name, barcode_entry.get()), rebuild()))
+            
+            def recommend_po_before_receive():
+                response = PendingOrders().get_po_recommendations(product_name)
+                if response["Response"] == "Log with No PO reference":
+                    receive_non_cons(product_name, barcode_entry.get())
+                    modify_widgets(non_consumables_widget.add_widgets, include=["Quantity", "Date", "Initials", "PONumber", "VendorID"])
+                elif response["Response"] == "PO selected":
+                    pending_id = response["PendingId"]
+                    row = PendingOrders().get_row(pending_id)
+                    
+                    vendor_result = Vendors(root).show_vendor_recommendations(product_name, row["SupplierName"])
+
+                    receive_non_cons(product_name, barcode_entry.get())
+                    modify_widgets(non_consumables_widget.add_widgets, include=["Quantity", "Date", "Initials", "PONumber", "VendorID", "POid"])
+                    
+                    non_consumables_widget.add_entries["Quantity"].delete(0, tk.END)
+                    non_consumables_widget.add_entries["Quantity"].insert(0, row["OrdQty"])
+                    non_consumables_widget.add_entries["PONumber"].delete(0, tk.END)
+                    non_consumables_widget.add_entries["PONumber"].insert(0, row["PONum"])
+                    non_consumables_widget.add_entries["POid"].delete(0, tk.END)
+                    non_consumables_widget.add_entries["POid"].insert(0, row["Id"])
+
+                    if vendor_result["Response"] == "Vendor Matched" or vendor_result["Response"] == "Vendor Selected":
+                        non_consumables_widget.add_entries["VendorID"].delete(0, tk.END)
+                        non_consumables_widget.add_entries["VendorID"].insert(0, vendor_result["VendorId"])
+                    popup = non_consumables_widget.popup
+                    popup.transient(non_consumables_widget)
+                    popup.grab_set()
+                    popup.focus_force()
+                    non_consumables_widget.add_entries["Initials"].focus_set()
+ 
+                    rebuild()
+            
+            override_object_function(receive_action, "action", lambda self: recommend_po_before_receive())
 
             verify_action = StockVerifyAction(db_path, product_name, non_consumables_widget, consumables_widget, button_widgets, frequency=frequency)
 
@@ -968,7 +991,9 @@ if __name__ == "__main__":
         notebook.add(cons_log_tab, text="Consumable Logs")
         notebook.add(non_cons_log_tab, text="Non-consumable Logs")
         notebook.add(product_manager_tab, text="Products")
-
+        
+        po_controller = PendingOrders()
+        po_controller.create_pending_tab(notebook)
         Settings(notebook)
 
         # Initial load
@@ -1009,6 +1034,5 @@ if __name__ == "__main__":
     # registry.on_table_update(show_warning_if_app_outdated) 
     # show_warning_if_app_outdated()
     
-    registry.on_table_update(entry_helpers.update_helpers, parents=["Products"])
-
+    registry.on_table_update(entry_helpers.update_helpers, parents=["Products"]) 
     root.mainloop()

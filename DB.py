@@ -12,7 +12,12 @@ import hashlib
 import marshal
 from datetime import date
 from sqlite3 import connect
+from contextlib import closing
 from migrations import *
+from AdminHashDB import (
+    get_admin_password_hash as _get_admin_password_hash,
+    set_admin_password_hash as _set_admin_password_hash,
+)
 
 APP_NAME = "InventoryApp"
 CONFIG_FILE = "config.ini"
@@ -232,6 +237,20 @@ def connect(db_path=None):
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON;")  # ensure FK checks
     return conn
+
+
+def get_admin_password_hash() -> str | None:
+    """Read the admin password hash from Settings."""
+    with closing(connect()) as conn:
+        return _get_admin_password_hash(conn)
+
+
+def set_admin_password_hash(password_hash: str) -> None:
+    """Store an already-hashed admin password in Settings."""
+    with closing(connect()) as conn:
+        with conn:
+            _set_admin_password_hash(conn, password_hash)
+
 
 def recreate_dangerously_low(db_path):
     conn = connect(db_path)
@@ -768,7 +787,9 @@ def migrate(db_path):
             only_unopened_are_available,
             create_vendor_id_column_in_consumable_logs,
             add_and_populate_vendor_columns_for_non_consumables,
-            fix_consumable_logs_not_enforcing_foreign_key
+            fix_consumable_logs_not_enforcing_foreign_key,
+            add_po_id_column_in_consumable_logs,
+            add_po_id_column_in_non_cons
     ]
     try:
         conn.execute("PRAGMA foreign_keys = OFF;")
@@ -886,41 +907,42 @@ def try_catch_monthly_email_turn(conn, on_catch):
     try:
         conn.execute("BEGIN")
 
+
         last_sent = get_monthly_email_last_sent(conn)
 
-        if last_sent == date.today():
-            conn.rollback()
-            return False
-
-        set_monthly_email_last_sent(
-            conn,
-            date.today()
-        )
-
-        on_catch()
-
         conn.commit()
-        return True
 
-    except Exception:
+    except Exception as e:
+        print(e)
         conn.rollback()
         raise
+    conn.close()
+    if last_sent != date.today():
+        on_catch()
 
 
 def clear_monthly_email_last_sent(conn=None):
     conn_was_none = conn is None
+
     if conn_was_none:
         conn = connect(get_db_path())
-    cursor = conn.cursor()
 
-    cursor.execute("""
-        UPDATE Settings
-        SET Value = ''
-        WHERE Key = 'MonthlyEmailLastSent'
-    """)
-    if conn_was_none:
-        conn.close()
+    try:
+        cursor = conn.cursor()
 
+        cursor.execute("""
+            UPDATE Settings
+            SET Value = ''
+            WHERE Key = 'MonthlyEmailLastSent'
+        """)
+
+        if conn_was_none:
+            conn.commit()
+
+    finally:
+        # Only close connections created inside this function.
+        if conn_was_none:
+            conn.close()
 
 def get_out_of_stock():
     conn = connect(get_db_path())
@@ -1782,3 +1804,13 @@ def get_vendor_options(product_name):
 
     return result
 
+from PendingMVC.PendingDB import (
+    pending_table_exists,
+    initialize_pending_tables,
+    import_pending,
+    get_import_history,
+    undo_import,
+    get_active_pending,
+)
+
+initialize_pending_tables()

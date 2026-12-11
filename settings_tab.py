@@ -2,6 +2,11 @@ import DB
 import tkinter as tk
 from tkinter import ttk, messagebox
 from Application import Application
+from admin_password_hash import (
+    get_admin_password_hash,
+    set_admin_password,
+    reset_admin_password,
+)
 
 class Settings(ttk.Frame):
     def __init__(self, notebook):
@@ -14,7 +19,40 @@ class Settings(ttk.Frame):
     
     def create(self):
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        # ==================================================
+        # Admin Password
+        # ==================================================
+
+        admin_frame = ttk.LabelFrame(
+            self,
+            text="Admin Password",
+            padding=10
+        )
+        admin_frame.grid(
+            row=0,
+            column=0,
+            sticky="ew",
+            padx=10,
+            pady=(10, 0)
+        )
+        admin_frame.columnconfigure(0, weight=1)
+
+        self.admin_password_status = ttk.Label(admin_frame, text="")
+        self.admin_password_status.grid(row=0, column=0, sticky="w")
+
+        self.admin_password_button = ttk.Button(
+            admin_frame,
+            command=self.open_admin_password_dialog
+        )
+        self.admin_password_button.grid(
+            row=0,
+            column=1,
+            sticky="e",
+            padx=(15, 0)
+        )
+        self.refresh_admin_password_status()
 
         # ==================================================
         # Monthly Reports
@@ -27,7 +65,7 @@ class Settings(ttk.Frame):
         )
 
         reports_frame.grid(
-            row=0,
+            row=1,
             column=0,
             sticky="ew",
             padx=10,
@@ -94,7 +132,7 @@ class Settings(ttk.Frame):
         )
 
         recipients_frame.grid(
-            row=1,
+            row=2,
             column=0,
             sticky="nsew",
             padx=10,
@@ -174,6 +212,27 @@ class Settings(ttk.Frame):
 
         self.load_recipients()
 
+
+    def refresh_admin_password_status(self):
+        configured = get_admin_password_hash() is not None
+        if configured:
+            self.admin_password_status.configure(
+                text="Admin password is configured."
+            )
+            self.admin_password_button.configure(text="Reset Password")
+        else:
+            self.admin_password_status.configure(
+                text="No admin password has been set."
+            )
+            self.admin_password_button.configure(text="Set Password")
+
+    def open_admin_password_dialog(self):
+        dialog = AdminPasswordDialog(
+            self,
+            changing=get_admin_password_hash() is not None
+        )
+        self.wait_window(dialog)
+        self.refresh_admin_password_status()
 
     def refresh_email_status(self):
         if Application.test_send_email():
@@ -269,7 +328,7 @@ class Settings(ttk.Frame):
     # ======================================================
 
     def send_report(self):
-        result = Application.send_monthly_report()
+        result = Application.send_monthly_report_delegated()
         messagebox.showinfo(
             "Report",
             str(result)
@@ -342,3 +401,104 @@ class RecipientDialog(tk.Toplevel):
         self.result = self.entry.get().strip()
         self.destroy()
 
+
+
+class AdminPasswordDialog(tk.Toplevel):
+    """Modal password setup/reset dialog. Passwords are never shown in cleartext."""
+
+    def __init__(self, parent, changing: bool):
+        super().__init__(parent)
+        self.changing = changing
+        self.title("Reset Admin Password" if changing else "Set Admin Password")
+        self.resizable(False, False)
+        self.columnconfigure(1, weight=1)
+
+        fields = []
+        if changing:
+            fields.append(("Current password:", "current"))
+        fields.extend((
+            ("New password:", "new"),
+            ("Confirm new password:", "confirm"),
+        ))
+
+        self.entries = {}
+        for row_index, (label_text, name) in enumerate(fields):
+            ttk.Label(self, text=label_text).grid(
+                row=row_index, column=0, padx=(15, 8), pady=6, sticky="e"
+            )
+            entry = ttk.Entry(self, show="*", width=32)
+            entry.grid(
+                row=row_index, column=1, padx=(0, 15), pady=6, sticky="ew"
+            )
+            self.entries[name] = entry
+
+        info_row = len(fields)
+        ttk.Label(self, text="Use at least 8 characters.").grid(
+            row=info_row,
+            column=0,
+            columnspan=2,
+            padx=15,
+            pady=(4, 10),
+            sticky="w",
+        )
+
+        buttons = ttk.Frame(self)
+        buttons.grid(
+            row=info_row + 1,
+            column=0,
+            columnspan=2,
+            padx=15,
+            pady=(0, 15),
+            sticky="e",
+        )
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(
+            side="right", padx=(8, 0)
+        )
+        ttk.Button(
+            buttons,
+            text="Reset Password" if changing else "Set Password",
+            command=self.save,
+        ).pack(side="right")
+
+        self.transient(parent.winfo_toplevel())
+        self.grab_set()
+        self.entries["current" if changing else "new"].focus_set()
+        self.bind("<Return>", lambda _event: self.save())
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+    def save(self):
+        new_password = self.entries["new"].get()
+        confirm_password = self.entries["confirm"].get()
+        if new_password != confirm_password:
+            messagebox.showerror(
+                "Password Mismatch",
+                "New password and confirmation do not match.",
+                parent=self,
+            )
+            return
+
+        try:
+            if self.changing:
+                current_password = self.entries["current"].get()
+                reset_admin_password(current_password, new_password)
+            else:
+                set_admin_password(new_password)
+        except (ValueError, TypeError) as exc:
+            messagebox.showerror("Unable to Save Password", str(exc), parent=self)
+            return
+        except OSError as exc:
+            messagebox.showerror(
+                "Unable to Save Password",
+                f"Could not write the admin password hash: {exc}",
+                parent=self,
+            )
+            return
+
+        for entry in self.entries.values():
+            entry.delete(0, tk.END)
+        messagebox.showinfo(
+            "Admin Password",
+            "Admin password has been updated successfully.",
+            parent=self,
+        )
+        self.destroy()

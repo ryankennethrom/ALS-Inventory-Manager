@@ -7,6 +7,9 @@ next_id = 0
 def register(widget, parents):
     global next_id
 
+    if parents == []:
+        raise Exception("The function 'registry.register' expects its parameter 'parents' to have at least one valid value")
+
     for parent in parents:
         if parent not in relation_widgets:
             relation_widgets[parent] = [widget]

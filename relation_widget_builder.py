@@ -100,7 +100,17 @@ class RelationWidgetBuilder():
         self.widget_params["no_export"] = True
         return self
 
+    def is_admin_protected(self):
+        self.widget_params["is_admin_protected"] = True
+        return self
+
+    def has_no_parent(self):
+        return self.widget_params["master"] is None
+
     def build(self):
+        if self.has_no_parent():
+            raise Exception("Parent widget must be defined")
+
         interface = RelationInterface(
                 db_path=self.db_path,
                 **self.interface_params
