@@ -259,7 +259,7 @@ class PendingView:
 
         - Select a purchase order.
         - Mark the current purchase order as outdated.
-        - Log the transaction without a PO reference.
+        - Log the transaction with an external PONumber.
 
         All outcomes return the same dictionary format used by
         show_po_recommendations_popup().
@@ -610,7 +610,7 @@ class PendingView:
 
         ttk.Button(
             button_frame,
-            text="Log with no PO reference",
+            text="Log with external PONumber",
             command=log_with_no_po_reference,
         ).grid(
             row=0,
@@ -631,12 +631,13 @@ class PendingView:
         self,
         product_name,
         records,
+        item_description=None,
     ):
         """
         Show all waiting purchase orders and return the user's choice.
 
         The user can double-click a PO to select it or choose
-        "Log with No PO reference".
+        "Log with external PONumber".
 
         Returns:
             dict:
@@ -693,14 +694,29 @@ class PendingView:
             "POs below and double-click the matching PO if you "
             "recognize it. If you know what you are logging "
             "doesn't have a pending PO record, then click "
-            "'Log with No PO reference' instead."
+            "'Log with external PONumber' instead."
         )
 
-        heading = (
-            f"Product: {product_name}\n\n{message}"
-            if product_name
-            else message
-        )
+        if product_name and item_description:
+            heading = (
+                f"Product: {product_name}\n"
+                f"Expected item description: "
+                f"{item_description}\n\n"
+                f"{message}"
+            )
+        elif product_name:
+            heading = (
+                f"Product: {product_name}\n\n"
+                f"{message}"
+            )
+        elif item_description:
+            heading = (
+                f"Expected item description: "
+                f"{item_description}\n\n"
+                f"{message}"
+            )
+        else:
+            heading = message
 
         ttk.Label(
             popup,
@@ -852,7 +868,7 @@ class PendingView:
 
         ttk.Button(
             button_frame,
-            text="Log with No PO reference",
+            text="Log with external PONumber",
             command=no_po_reference,
         ).grid(
             row=0,

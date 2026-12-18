@@ -803,7 +803,10 @@ if __name__ == "__main__":
                     pending_id = response["PendingId"]
                     row = PendingOrders().get_row(pending_id)
                     
-                    vendor_result = Vendors(root).show_vendor_recommendations(product_name, row["SupplierName"])
+                    vendor_result = Vendors(root).show_matching_po_vendors(product_name, row["SupplierName"])
+
+                    if vendor_result["Response"] == "Cancelled":
+                        return
 
                     receive_non_cons(product_name, barcode_entry.get())
                     modify_widgets(non_consumables_widget.add_widgets, include=["Quantity", "Date", "Initials", "PONumber", "VendorID", "POid"])

@@ -4,7 +4,7 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-
+from decimal import Decimal, InvalidOperation
 import DB
 
 
@@ -45,6 +45,9 @@ SOURCE_COLUMNS = (
     "addl_info_key",
 )
 
+ALLOWED_SHIP_TO_LOCATION = (
+    "CA AB Edmonton 9450 17th Ave NW EMAM"
+)
 
 # Allowed values for Pending.Status.
 STATUS_WAITING = "Waiting to be received"
@@ -281,6 +284,31 @@ def _is_empty_item_description(value):
     """
     return value is None or str(value).strip() == ""
 
+def _is_zero_quantity(value):
+    """
+    Return True when the order quantity is numerically zero.
+
+    Handles values such as:
+    - 0
+    - "0"
+    - "0.0"
+    - "0.00"
+
+    Blank or non-numeric values are not treated as zero.
+    """
+    if value is None:
+        return False
+
+    text = str(value).strip()
+
+    if not text:
+        return False
+
+    try:
+        return Decimal(text) == 0
+
+    except InvalidOperation:
+        return False
 
 def _clean_rows(headers, rows):
     """
@@ -290,7 +318,11 @@ def _clean_rows(headers, rows):
     are ignored.
 
     Importing stops at the first row whose ItemDescrip value is empty.
-    That row and all rows after it are ignored.
+
+    Only rows whose ShipToLocation value matches
+    ALLOWED_SHIP_TO_LOCATION are imported.
+
+    Rows with an OrdQty value of zero are ignored.
     """
     normalized = _normalize_headers(headers)
 
@@ -300,11 +332,32 @@ def _clean_rows(headers, rows):
         if name is not None and name not in positions:
             positions[name] = index
 
-    item_description_position = positions.get("ItemDescrip")
+    item_description_position = positions.get(
+        "ItemDescrip"
+    )
 
     if item_description_position is None:
         raise ValueError(
             'The source file must contain an "ItemDescrip" column.'
+        )
+
+    ship_to_location_position = positions.get(
+        "ShipToLocation"
+    )
+
+    if ship_to_location_position is None:
+        raise ValueError(
+            'The source file must contain a '
+            '"ShipToLocation" column.'
+        )
+
+    order_quantity_position = positions.get(
+        "OrdQty"
+    )
+
+    if order_quantity_position is None:
+        raise ValueError(
+            'The source file must contain an "OrdQty" column.'
         )
 
     cleaned = []
@@ -325,6 +378,25 @@ def _clean_rows(headers, rows):
         ):
             continue
 
+        if (
+            order_quantity_position < len(row)
+            and _is_zero_quantity(
+                row[order_quantity_position]
+            )
+        ):
+            continue
+
+        ship_to_location = row[
+            ship_to_location_position
+        ]
+
+        if (
+            ship_to_location is None
+            or str(ship_to_location).strip()
+            != ALLOWED_SHIP_TO_LOCATION
+        ):
+            continue
+
         values = []
 
         for name in SOURCE_COLUMNS:
@@ -335,12 +407,13 @@ def _clean_rows(headers, rows):
                 continue
 
             value = row[position]
-            values.append("" if value is None else str(value))
+            values.append(
+                "" if value is None else str(value)
+            )
 
         cleaned.append(tuple(values))
 
     return cleaned
-
 
 def _calculate_data_hash(rows):
     """

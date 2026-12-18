@@ -135,6 +135,7 @@ class PendingOrders:
         return self.view.show_po_recommendations_popup(
             product_name,
             records,
+            item_description,
         )
 
     def get_po_recommendations(self, product_name):

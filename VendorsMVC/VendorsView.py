@@ -31,70 +31,14 @@ class VendorsView:
 
         popup.geometry(f"{width}x{height}+{x}+{y}")
 
-    def show_vendor_recommendations(
-        self,
-        product_name,
-        vendor_number,
-        records,
-    ):
+    def _build_vendor_table(self, parent, records):
         """
-        Show all vendors for a product and return the user's selection.
+        Build the vendor Treeview and its scrollbar.
 
-        The user can:
-
-        - Double-click an existing vendor:
-          {"Response": "Vendor Selected", "VendorId": <id>}
-
-        - Select the new-vendor button:
-          {"Response": "New Vendor"}
-
-        The window cannot be closed using the title-bar X button.
+        Returns:
+            ttk.Treeview: The populated vendor table.
         """
-        parent = self.parent.winfo_toplevel()
-
-        popup = tk.Toplevel(parent)
-        popup.title("Vendor Recommendations")
-        popup.transient(parent)
-
-        self._center_popup(popup, 900, 520)
-
-        # Prevent the title-bar X button from closing the popup.
-        popup.protocol(
-            "WM_DELETE_WINDOW",
-            lambda: None,
-        )
-
-        popup.columnconfigure(0, weight=1)
-        popup.rowconfigure(1, weight=1)
-
-        response = {
-            "Response": "New Vendor",
-        }
-
-        heading_text = (
-            "No matching vendor was found for this product and "
-            "vendor number.\n\n"
-            f"Product: {product_name}\n"
-            f"Requested vendor number: {vendor_number}\n\n"
-            "Double-click an existing vendor below if it is correct, "
-            "or select the button to create a new vendor for this "
-            "product."
-        )
-
-        ttk.Label(
-            popup,
-            text=heading_text,
-            justify="left",
-            wraplength=850,
-        ).grid(
-            row=0,
-            column=0,
-            sticky="ew",
-            padx=15,
-            pady=(15, 10),
-        )
-
-        table_frame = ttk.Frame(popup)
+        table_frame = ttk.Frame(parent)
         table_frame.grid(
             row=1,
             column=0,
@@ -198,6 +142,68 @@ class VendorsView:
                 ),
             )
 
+        return tree
+
+    def show_vendor_recommendations(
+        self,
+        product_name,
+        vendor_number,
+        records,
+    ):
+        """
+        Show all vendors for a product and return the user's selection.
+
+        The user can:
+
+        - Double-click an existing vendor:
+          {"Response": "Vendor Selected", "VendorId": <id>}
+
+        - Select the new-vendor button:
+          {"Response": "New Vendor"}
+
+        - Close the window with the title-bar X button:
+          {"Response": "Cancelled"}
+        """
+        parent = self.parent.winfo_toplevel()
+
+        popup = tk.Toplevel(parent)
+        popup.title("Vendor Recommendations")
+        popup.transient(parent)
+
+        self._center_popup(popup, 900, 520)
+
+        popup.columnconfigure(0, weight=1)
+        popup.rowconfigure(1, weight=1)
+
+        response = {
+            "Response": "Cancelled",
+        }
+
+        heading_text = (
+            "No matching vendor was found for this product and "
+            "vendor number.\n\n"
+            f"Product: {product_name}\n"
+            f"Requested vendor number: {vendor_number}\n\n"
+            "Double-click an existing vendor below if it is correct, "
+            "or select the button to create a new vendor for this "
+            "product."
+        )
+
+        ttk.Label(
+            popup,
+            text=heading_text,
+            justify="left",
+            wraplength=850,
+        ).grid(
+            row=0,
+            column=0,
+            sticky="ew",
+            padx=15,
+            pady=(15, 10),
+        )
+
+        tree = self._build_vendor_table(popup, records)
+
         def select_vendor(event=None):
             """
             Return the selected vendor after a double-click.
@@ -230,9 +236,27 @@ class VendorsView:
 
             popup.destroy()
 
+        def cancel():
+            """
+            Return the cancelled response.
+            """
+            response.clear()
+            response.update(
+                {
+                    "Response": "Cancelled",
+                }
+            )
+
+            popup.destroy()
+
         tree.bind(
             "<Double-1>",
             select_vendor,
+        )
+
+        popup.protocol(
+            "WM_DELETE_WINDOW",
+            cancel,
         )
 
         button_frame = ttk.Frame(popup)
@@ -259,12 +283,156 @@ class VendorsView:
             sticky="e",
         )
 
-        # Ensure keyboard focus starts on the vendor list when possible.
         tree.focus_set()
 
-        # Make the popup modal.
         popup.grab_set()
+        popup.wait_window()
 
+        return response
+
+    def show_matching_po_vendors(
+        self,
+        product_name,
+        po_vendor,
+        records,
+    ):
+        """
+        Show existing vendors for a product when the purchase-order
+        vendor is not recognized.
+
+        The user can:
+
+        - Double-click an existing vendor:
+          {"Response": "Vendor Selected", "VendorId": <id>}
+
+        - Select the new-vendor button:
+          {"Response": "New Vendor"}
+
+        - Close the window with the title-bar X button:
+          {"Response": "Cancelled"}
+        """
+        parent = self.parent.winfo_toplevel()
+
+        popup = tk.Toplevel(parent)
+        popup.title("Vendor Recommendations")
+        popup.transient(parent)
+
+        self._center_popup(popup, 900, 520)
+
+        popup.columnconfigure(0, weight=1)
+        popup.rowconfigure(1, weight=1)
+
+        response = {
+            "Response": "Cancelled",
+        }
+
+        heading_text = (
+            f"This purchase order has the vendor '{po_vendor}' "
+            f"which the system doesn't recognize for the product '{product_name}'.\n\n"
+            "If the vendor exists below under a different alias, double-click it. If the vendor is a new vendor for this product, "
+            f"select the button on the bottom right"
+        )
+
+        ttk.Label(
+            popup,
+            text=heading_text,
+            justify="left",
+            wraplength=850,
+        ).grid(
+            row=0,
+            column=0,
+            sticky="ew",
+            padx=15,
+            pady=(15, 10),
+        )
+
+        tree = self._build_vendor_table(popup, records)
+
+        def select_vendor(event=None):
+            """
+            Return the selected vendor after a double-click.
+            """
+            selection = tree.selection()
+
+            if not selection:
+                return
+
+            response.clear()
+            response.update(
+                {
+                    "Response": "Vendor Selected",
+                    "VendorId": int(selection[0]),
+                }
+            )
+
+            popup.destroy()
+
+        def new_vendor():
+            """
+            Return the new-vendor response.
+            """
+            response.clear()
+            response.update(
+                {
+                    "Response": "New Vendor",
+                }
+            )
+
+            popup.destroy()
+
+        def cancel():
+            """
+            Return the cancelled response.
+            """
+            response.clear()
+            response.update(
+                {
+                    "Response": "Cancelled",
+                }
+            )
+
+            popup.destroy()
+
+        tree.bind(
+            "<Double-1>",
+            select_vendor,
+        )
+
+        popup.protocol(
+            "WM_DELETE_WINDOW",
+            cancel,
+        )
+
+        button_frame = ttk.Frame(popup)
+        button_frame.grid(
+            row=2,
+            column=0,
+            sticky="ew",
+            padx=15,
+            pady=(0, 15),
+        )
+
+        button_frame.columnconfigure(
+            0,
+            weight=1,
+        )
+
+        ttk.Button(
+            button_frame,
+            text=(
+                f"'{po_vendor}' is a new vendor for "
+                f"'{product_name}'"
+            ),
+            command=new_vendor,
+        ).grid(
+            row=0,
+            column=1,
+            sticky="e",
+        )
+
+        tree.focus_set()
+
+        popup.grab_set()
         popup.wait_window()
 
         return response
