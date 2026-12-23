@@ -1,6 +1,5 @@
 import tkinter as tk
-from tkinter import ttk
-
+from tkinter import messagebox, ttk
 
 class VendorsView:
     """
@@ -327,9 +326,9 @@ class VendorsView:
         }
 
         heading_text = (
-            f"This purchase order has the vendor '{po_vendor}' "
-            f"which the system doesn't recognize for the product '{product_name}'.\n\n"
-            "If the vendor exists below under a different alias, double-click it. If the vendor is a new vendor for this product, "
+            f"You are about to import a pending order for the product '{product_name}'. "
+            f"The import file shows a vendor for '{product_name}' that the system doesn't recognize '{po_vendor}'.\n\n"
+            f"If the vendor '{po_vendor}' exists below under a different alias, double-click it. If the vendor '{po_vendor}' is a new vendor for the product '{product_name}', "
             f"select the button on the bottom right"
         )
 
@@ -436,3 +435,213 @@ class VendorsView:
         popup.wait_window()
 
         return response
+
+    def ask_update_vendor_details(
+    self,
+    changes,
+    pending_row=None,
+    parent=None,
+):
+        """
+        Let the user choose which values should be used to update an
+        existing ProductVendorDetails row.
+
+        Args:
+            changes:
+                List of dictionaries with:
+                    {
+                        "field": str,
+                        "old_value": object,
+                        "new_value": object,
+                    }
+
+            pending_row (dict | None):
+                The purchase-order row, used for the description.
+
+            parent:
+                Optional Tkinter parent.
+
+        Returns:
+            dict | None:
+                Selected values, or None when the user cancels.
+        """
+        if not changes:
+            return {}
+
+        if parent is None:
+            parent = self.parent
+
+        if pending_row is None:
+            pending_row = {}
+
+        popup = tk.Toplevel(parent)
+        popup.title("Update Product Vendor Details?")
+        popup.transient(parent)
+        popup.grab_set()
+
+        self._center_popup(
+            popup,
+            760,
+            max(300, 180 + len(changes) * 90),
+        )
+
+        popup.columnconfigure(0, weight=1)
+        popup.rowconfigure(1, weight=1)
+
+        result = {"values": None}
+
+        ttk.Label(
+            popup,
+            text=(
+                f"You are about to import a pending order for the product "
+                f"'{pending_row.get('ProductName')}'. The pending order "
+                "indicates that vendor details for this product has changed. "
+                "Please check the vendor detail changes below.\n"
+                "Choose which value to keep for each field and click apply."
+            ),
+            justify="left",
+            wraplength=700,
+        ).grid(
+            row=0,
+            column=0,
+            sticky="ew",
+            padx=20,
+            pady=(20, 10),
+        )
+
+        changes_frame = ttk.Frame(popup)
+        changes_frame.grid(
+            row=1,
+            column=0,
+            sticky="nsew",
+            padx=20,
+            pady=(0, 10),
+        )
+        changes_frame.columnconfigure(1, weight=1)
+
+        selected_values = {}
+        value_labels = {}
+
+        for row_index, change in enumerate(changes):
+            field = change["field"]
+            old_value = change.get("old_value")
+            new_value = change.get("new_value")
+
+            old_text = "" if old_value is None else str(old_value)
+            new_text = "" if new_value is None else str(new_value)
+
+            # Default to the new value.
+            selected_values[field] = new_value
+
+            ttk.Label(
+                changes_frame,
+                text=f"{field}:",
+                font=("TkDefaultFont", 9, "bold"),
+            ).grid(
+                row=row_index,
+                column=0,
+                sticky="nw",
+                padx=(0, 10),
+                pady=8,
+            )
+
+            value_label = ttk.Label(
+                changes_frame,
+                text=f"{old_text} -> {new_text}",
+                wraplength=320,
+                justify="left",
+            )
+            value_label.grid(
+                row=row_index,
+                column=1,
+                sticky="w",
+                padx=(0, 10),
+                pady=8,
+            )
+            value_labels[field] = value_label
+
+            button_frame = ttk.Frame(changes_frame)
+            button_frame.grid(
+                row=row_index,
+                column=2,
+                sticky="e",
+                pady=4,
+            )
+
+            def choose_old_value(
+                field_name=field,
+                chosen_value=old_value,
+                old_display=old_text,
+            ):
+                selected_values[field_name] = chosen_value
+                value_labels[field_name].configure(
+                    text=f"{old_display} -> {old_display}",
+                )
+
+            def choose_new_value(
+                field_name=field,
+                chosen_value=new_value,
+                old_display=old_text,
+                new_display=new_text,
+            ):
+                selected_values[field_name] = chosen_value
+                value_labels[field_name].configure(
+                    text=f"{old_display} -> {new_display}",
+                )
+
+            ttk.Button(
+                button_frame,
+                text="Keep old value",
+                command=choose_old_value,
+            ).pack(
+                side="left",
+                padx=(0, 5),
+            )
+
+            ttk.Button(
+                button_frame,
+                text="Use new value",
+                command=choose_new_value,
+            ).pack(
+                side="left",
+            )
+
+        button_frame = ttk.Frame(popup)
+        button_frame.grid(
+            row=2,
+            column=0,
+            sticky="e",
+            padx=20,
+            pady=(0, 20),
+        )
+
+        def cancel():
+            result["values"] = None
+            popup.destroy()
+
+        def apply():
+            result["values"] = dict(selected_values)
+            popup.destroy()
+
+        ttk.Button(
+            button_frame,
+            text="Cancel",
+            command=cancel,
+        ).pack(
+            side="right",
+            padx=(8, 0),
+        )
+
+        ttk.Button(
+            button_frame,
+            text="Apply",
+            command=apply,
+        ).pack(
+            side="right",
+        )
+
+        popup.protocol("WM_DELETE_WINDOW", cancel)
+        popup.wait_window()
+
+        return result["values"]
+

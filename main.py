@@ -168,7 +168,6 @@ if __name__ == "__main__":
 
     DB.PATH = db_path
     DB.init_db(db_path)
-    DB.migrate(db_path)
     DB.add_column(db_path, "NonconsumableLogs", "Comments", "TEXT", default="''")
     if Application.should_send_monthly_email():
         def on_catch():
@@ -715,14 +714,32 @@ if __name__ == "__main__":
 
             receive_action = StockVerifyAction(db_path, product_name, non_consumables_widget, consumables_widget, button_widgets, frequency=frequency, action_type="Receive")
 
+
             def recommend_po_before_receive():
                 response = PendingOrders().get_po_recommendations(product_name)
 
                 if response["Response"] == "Log with No PO reference":
-                    pass
+                    receive_cons(product_name, barcode)
                 elif response["Response"] == "PO selected":
                     pending_id = response["PendingId"]
-                receive_cons(product_name, barcode)
+                    row = PendingOrders().get_row(pending_id)
+                    
+                    receive_cons(product_name, barcode)
+                    
+                    consumables_widget.add_entries["Quantity"].delete(0, tk.END)
+                    consumables_widget.add_entries["Quantity"].insert(0, row["OrdQty"])
+                    consumables_widget.add_entries["PONumber"].delete(0, tk.END)
+                    consumables_widget.add_entries["PONumber"].insert(0, row["PONum"])
+                    consumables_widget.add_entries["VendorID"].delete(0, tk.END)
+                    consumables_widget.add_entries["VendorID"].insert(0, row["VendorID"])
+                    
+                    popup = consumables_widget.popup
+                    popup.transient(consumables_widget)
+                    popup.grab_set()
+                    popup.focus_force()
+
+                rebuild()
+
 
             override_object_function(receive_action, "action", lambda self: recommend_po_before_receive())
 
@@ -802,32 +819,23 @@ if __name__ == "__main__":
                 elif response["Response"] == "PO selected":
                     pending_id = response["PendingId"]
                     row = PendingOrders().get_row(pending_id)
-                    
-                    vendor_result = Vendors(root).show_matching_po_vendors(product_name, row["SupplierName"])
-
-                    if vendor_result["Response"] == "Cancelled":
-                        return
 
                     receive_non_cons(product_name, barcode_entry.get())
-                    modify_widgets(non_consumables_widget.add_widgets, include=["Quantity", "Date", "Initials", "PONumber", "VendorID", "POid"])
+                    modify_widgets(non_consumables_widget.add_widgets, include=["Quantity", "Date", "Initials", "PONumber", "VendorID"])
                     
                     non_consumables_widget.add_entries["Quantity"].delete(0, tk.END)
                     non_consumables_widget.add_entries["Quantity"].insert(0, row["OrdQty"])
                     non_consumables_widget.add_entries["PONumber"].delete(0, tk.END)
                     non_consumables_widget.add_entries["PONumber"].insert(0, row["PONum"])
-                    non_consumables_widget.add_entries["POid"].delete(0, tk.END)
-                    non_consumables_widget.add_entries["POid"].insert(0, row["Id"])
-
-                    if vendor_result["Response"] == "Vendor Matched" or vendor_result["Response"] == "Vendor Selected":
-                        non_consumables_widget.add_entries["VendorID"].delete(0, tk.END)
-                        non_consumables_widget.add_entries["VendorID"].insert(0, vendor_result["VendorId"])
+                    non_consumables_widget.add_entries["VendorID"].delete(0, tk.END)
+                    non_consumables_widget.add_entries["VendorID"].insert(0, row["VendorID"])
                     popup = non_consumables_widget.popup
                     popup.transient(non_consumables_widget)
                     popup.grab_set()
                     popup.focus_force()
                     non_consumables_widget.add_entries["Initials"].focus_set()
  
-                    rebuild()
+                rebuild()
             
             override_object_function(receive_action, "action", lambda self: recommend_po_before_receive())
 

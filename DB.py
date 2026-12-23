@@ -788,8 +788,7 @@ def migrate(db_path):
             create_vendor_id_column_in_consumable_logs,
             add_and_populate_vendor_columns_for_non_consumables,
             fix_consumable_logs_not_enforcing_foreign_key,
-            add_po_id_column_in_consumable_logs,
-            add_po_id_column_in_non_cons
+            delete_pending_tables,
     ]
     try:
         conn.execute("PRAGMA foreign_keys = OFF;")
@@ -1358,6 +1357,7 @@ def init_db(db_path, test=False):
     conn.commit()
     conn.close()
 
+
 def delete_db(db_path):
     """Delete the SQLite database file."""
     if os.path.exists(db_path):
@@ -1813,4 +1813,5 @@ from PendingMVC.PendingDB import (
     get_active_pending,
 )
 
+migrate(get_db_path())
 initialize_pending_tables()

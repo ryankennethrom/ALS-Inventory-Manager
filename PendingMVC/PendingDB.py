@@ -2,13 +2,14 @@ import csv
 import hashlib
 import json
 import sqlite3
+
 from datetime import datetime
-from pathlib import Path
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
 import DB
 
 
-# Exact headers from the source export, in source order.
 SOURCE_COLUMNS = (
     "PONum",
     "Line",
@@ -45,46 +46,34 @@ SOURCE_COLUMNS = (
     "addl_info_key",
 )
 
+SKIP_ORDER = "__skip_order__"
+
 ALLOWED_SHIP_TO_LOCATION = (
     "CA AB Edmonton 9450 17th Ave NW EMAM"
 )
 
-# Allowed values for Pending.Status.
-STATUS_WAITING = "Waiting to be received"
-STATUS_RECEIVED = "Received"
-STATUS_CANCELLED = "Cancelled"
-
-VALID_STATUSES = (
-    STATUS_WAITING,
-    STATUS_RECEIVED,
-    STATUS_CANCELLED,
-)
-
-
 CREATE_PENDING_SQL = """
 CREATE TABLE IF NOT EXISTS Pending (
     Id INTEGER PRIMARY KEY AUTOINCREMENT,
-    Status TEXT NOT NULL DEFAULT 'Waiting to be received'
-        CHECK (
-            Status IN (
-                'Waiting to be received',
-                'Received',
-                'Cancelled'
-            )
-        ),
-    ImportedAt TEXT NOT NULL,
-    StatusChangedAt TEXT,
+
     ImportId INTEGER NOT NULL,
 
+    "ProductName" TEXT NOT NULL
+        REFERENCES Products (ProductName),
+
     "PONum" TEXT,
+    "OrdQty" TEXT,
+
+    "VendorID" INTEGER NOT NULL
+        REFERENCES ProductVendorDetails (id),
+
     "Line" TEXT,
     "PODate" TEXT,
     "SupplierName" TEXT,
     "ALSItem#" TEXT,
     "SupplItem#" TEXT,
     "ItemDescrip" TEXT,
-    "OrdQty" TEXT,
-    "UnitPrice" TEXT,
+    "UnitPrice" REAL,
     "Curr" TEXT,
     "UOM" TEXT,
     "OrdAmt" TEXT,
@@ -112,7 +101,6 @@ CREATE TABLE IF NOT EXISTS Pending (
 )
 """
 
-
 CREATE_IMPORTS_SQL = """
 CREATE TABLE IF NOT EXISTS PendingImports (
     ImportId INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -122,17 +110,131 @@ CREATE TABLE IF NOT EXISTS PendingImports (
 )
 """
 
+CREATE_PENDING_RECEIPTS_VIEW_SQL = """
+CREATE VIEW PendingReceipts AS
+WITH all_received_logs AS (
+    SELECT
+        "ProductName",
+        "PONumber",
+        "Quantity"
+    FROM ConsumableLogs
+
+    UNION ALL
+
+    SELECT
+        "ProductName",
+        "PONumber",
+        "Quantity"
+    FROM NonConsumableLogs
+    WHERE "ActionType" = 'Received'
+),
+
+received_totals AS (
+    SELECT
+        "ProductName",
+        "PONumber",
+        SUM(
+            COALESCE(
+                CAST("Quantity" AS REAL),
+                0
+            )
+        ) AS "QuantityReceived"
+    FROM all_received_logs
+    GROUP BY
+        "ProductName",
+        "PONumber"
+)
+
+SELECT
+    p."ProductName",
+    p."PONum",
+    p."OrdQty",
+    COALESCE(
+        r."QuantityReceived",
+        0
+    ) AS "QuantityReceived",
+    (
+        COALESCE(
+            CAST(p."OrdQty" AS REAL),
+            0
+        )
+        - COALESCE(
+            r."QuantityReceived",
+            0
+        )
+    ) AS "QtyAwaiting",
+
+    p."Id",
+    p."ImportId",
+    p."VendorID",
+    p."Line",
+    p."PODate",
+    p."SupplierName",
+    p."ALSItem#",
+    p."SupplItem#",
+    p."ItemDescrip",
+    p."UnitPrice",
+    p."Curr",
+    p."UOM",
+    p."OrdAmt",
+    p."RcvQty",
+    p."RcvAmt",
+    p."InvQty",
+    p."InvAmt",
+    p."DelivDate",
+    p."Requestor",
+    p."ReqNum",
+    p."Buyer",
+    p."HdrStat",
+    p."LineStat",
+    p."Location",
+    p."Dept",
+    p."NtrlAcct",
+    p."ShipToLocation",
+    p."CEPNum",
+    p."DocStyle",
+    p."PayGroup",
+    p."SupplSite",
+    p."RcvAmtLessInvAmt",
+    p."RcvQtyLessInvQty",
+    p."addl_info_key"
+
+FROM Pending AS p
+
+LEFT JOIN received_totals AS r
+    ON r."ProductName" = p."ProductName"
+   AND r."PONumber" = p."PONum"
+"""
+
+CREATE_PENDING_AWAITING_VIEW_SQL = """
+CREATE VIEW PendingAwaiting AS
+SELECT *
+FROM PendingReceipts
+WHERE "QtyAwaiting" > 0
+"""
+
+
+CREATE_PENDING_RECEIVED_COMPLETELY_VIEW_SQL = """
+CREATE VIEW PendingReceivedCompletely AS
+SELECT *
+FROM PendingReceipts
+WHERE "QtyAwaiting" <= 0
+"""
 
 def _connect():
     """
-    Open a database connection using the existing DB helpers.
+    Open a database connection using the existing DB helper.
     """
     conn = DB.connect(DB.get_db_path())
     conn.row_factory = sqlite3.Row
+
+    # Ensure SQLite enforces foreign-key constraints.
+    conn.execute("PRAGMA foreign_keys = ON")
+
     return conn
 
 
-def pending_table_exists() -> bool:
+def pending_table_exists():
     """
     Return True when the Pending table exists.
     """
@@ -148,16 +250,21 @@ def pending_table_exists() -> bool:
 
     return row is not None
 
-
 def initialize_pending_tables():
     """
-    Create the Pending tables and indexes.
-
-    Safe to call repeatedly on a correctly initialized database.
+    Create the Pending tables, indexes, and reporting views.
     """
     with _connect() as conn:
         conn.execute(CREATE_IMPORTS_SQL)
         conn.execute(CREATE_PENDING_SQL)
+
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS
+                ux_pending_imports_data_hash
+            ON PendingImports (DataHash)
+            """
+        )
 
         conn.execute(
             """
@@ -168,26 +275,47 @@ def initialize_pending_tables():
 
         conn.execute(
             """
-            CREATE INDEX IF NOT EXISTS idx_pending_status
-            ON Pending (Status)
+            CREATE INDEX IF NOT EXISTS idx_pending_product_name
+            ON Pending (ProductName)
             """
         )
 
         conn.execute(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS
-                ux_pending_imports_data_hash
-            ON PendingImports (DataHash)
+            CREATE INDEX IF NOT EXISTS idx_pending_vendor_id
+            ON Pending (VendorID)
             """
         )
 
+        # Drop dependent views first, then the base view.
+        conn.execute(
+            """
+            DROP VIEW IF EXISTS PendingAwaiting
+            """
+        )
+
+        conn.execute(
+            """
+            DROP VIEW IF EXISTS PendingReceivedCompletely
+            """
+        )
+
+        conn.execute(
+            """
+            DROP VIEW IF EXISTS PendingReceipts
+            """
+        )
+
+        conn.execute(CREATE_PENDING_RECEIPTS_VIEW_SQL)
+        conn.execute(CREATE_PENDING_AWAITING_VIEW_SQL)
+        conn.execute(CREATE_PENDING_RECEIVED_COMPLETELY_VIEW_SQL)
 
 def reset_pending_tables():
     """
     Delete and recreate the Pending tables.
 
-    Use only during development when existing pending-order data
-    can be discarded.
+    Use only during development when existing pending data may be
+    discarded.
     """
     with _connect() as conn:
         conn.execute("DROP TABLE IF EXISTS Pending")
@@ -196,9 +324,9 @@ def reset_pending_tables():
     initialize_pending_tables()
 
 
-def _read_source_rows(file_path: str):
+def _read_source_rows(file_path):
     """
-    Read headers and rows from a CSV or Excel file.
+    Read headers and rows from CSV or Excel.
 
     For Excel files, the active worksheet is used.
     """
@@ -215,18 +343,20 @@ def _read_source_rows(file_path: str):
 
             try:
                 headers = next(reader)
-            except StopIteration as exc:
-                raise ValueError("The CSV file is empty.") from exc
+            except StopIteration as error:
+                raise ValueError(
+                    "The CSV file is empty."
+                ) from error
 
             rows = list(reader)
 
     elif extension in {".xlsx", ".xlsm"}:
         try:
             from openpyxl import load_workbook
-        except ImportError as exc:
+        except ImportError as error:
             raise RuntimeError(
                 "Excel imports require openpyxl."
-            ) from exc
+            ) from error
 
         workbook = load_workbook(
             filename=path,
@@ -240,10 +370,10 @@ def _read_source_rows(file_path: str):
 
             try:
                 headers = list(next(iterator))
-            except StopIteration as exc:
+            except StopIteration as error:
                 raise ValueError(
                     "The Excel worksheet is empty."
-                ) from exc
+                ) from error
 
             rows = [list(row) for row in iterator]
 
@@ -260,12 +390,10 @@ def _read_source_rows(file_path: str):
 
 def _normalize_headers(headers):
     """
-    Map source headers to the expected column names.
-
-    Matching is case-insensitive and ignores surrounding whitespace.
+    Normalize source headers to SOURCE_COLUMNS.
     """
     lookup = {
-        str(name).strip().lower(): name
+        name.strip().lower(): name
         for name in SOURCE_COLUMNS
     }
 
@@ -279,23 +407,10 @@ def _normalize_headers(headers):
 
 
 def _is_empty_item_description(value):
-    """
-    Return True when ItemDescrip is blank or whitespace-only.
-    """
     return value is None or str(value).strip() == ""
 
+
 def _is_zero_quantity(value):
-    """
-    Return True when the order quantity is numerically zero.
-
-    Handles values such as:
-    - 0
-    - "0"
-    - "0.0"
-    - "0.00"
-
-    Blank or non-numeric values are not treated as zero.
-    """
     if value is None:
         return False
 
@@ -306,23 +421,17 @@ def _is_zero_quantity(value):
 
     try:
         return Decimal(text) == 0
-
     except InvalidOperation:
         return False
+
 
 def _clean_rows(headers, rows):
     """
     Align source rows to SOURCE_COLUMNS.
 
-    Missing columns are filled with empty strings and extra columns
-    are ignored.
-
-    Importing stops at the first row whose ItemDescrip value is empty.
-
-    Only rows whose ShipToLocation value matches
-    ALLOWED_SHIP_TO_LOCATION are imported.
-
-    Rows with an OrdQty value of zero are ignored.
+    Processing stops at the first blank ItemDescrip.
+    Rows with a zero OrdQty are ignored.
+    Rows with a non-matching ShipToLocation are ignored.
     """
     normalized = _normalize_headers(headers)
 
@@ -332,28 +441,21 @@ def _clean_rows(headers, rows):
         if name is not None and name not in positions:
             positions[name] = index
 
-    item_description_position = positions.get(
-        "ItemDescrip"
-    )
+    item_description_position = positions.get("ItemDescrip")
 
     if item_description_position is None:
         raise ValueError(
             'The source file must contain an "ItemDescrip" column.'
         )
 
-    ship_to_location_position = positions.get(
-        "ShipToLocation"
-    )
+    ship_to_location_position = positions.get("ShipToLocation")
 
     if ship_to_location_position is None:
         raise ValueError(
-            'The source file must contain a '
-            '"ShipToLocation" column.'
+            'The source file must contain a "ShipToLocation" column.'
         )
 
-    order_quantity_position = positions.get(
-        "OrdQty"
-    )
+    order_quantity_position = positions.get("OrdQty")
 
     if order_quantity_position is None:
         raise ValueError(
@@ -386,9 +488,7 @@ def _clean_rows(headers, rows):
         ):
             continue
 
-        ship_to_location = row[
-            ship_to_location_position
-        ]
+        ship_to_location = row[ship_to_location_position]
 
         if (
             ship_to_location is None
@@ -407,46 +507,110 @@ def _clean_rows(headers, rows):
                 continue
 
             value = row[position]
-            values.append(
-                "" if value is None else str(value)
-            )
 
+            if value is None:
+                values.append("")
+                continue
+
+            text = str(value).strip()
+
+            if name == "UnitPrice":
+                try:
+                    price = Decimal(text)
+
+                    if price < 0:
+                        price = Decimal("0")
+
+                    values.append(str(price))
+
+                except (InvalidOperation, ValueError):
+                    values.append("0")
+
+            else:
+                values.append(text)
         cleaned.append(tuple(values))
 
     return cleaned
 
-def _calculate_data_hash(rows):
-    """
-    Create a stable hash from the cleaned source rows.
 
-    The hash is based on the imported data, not the filename.
-    """
+def _calculate_data_hash(rows):
     payload = json.dumps(
         rows,
         ensure_ascii=False,
         separators=(",", ":"),
     )
 
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        payload.encode("utf-8")
+    ).hexdigest()
 
 
-def import_pending(file_path: str):
+def _validate_resolved_row(resolved, row_dict):
     """
-    Import purchase orders from a CSV or Excel file.
+    Validate the result returned by the controller resolver.
+    """
+    if not isinstance(resolved, dict):
+        raise ValueError(
+            "The product/vendor resolver must return a dictionary."
+        )
 
-    Importing stops at the first row with an empty ItemDescrip value.
+    product_name = str(
+        resolved.get("ProductName", "")
+        or ""
+    ).strip()
 
-    Returns:
-        int: The new ImportId.
+    vendor_id = resolved.get("VendorID")
 
-    Raises:
-        ValueError: When the file is empty, unsupported, missing
-            ItemDescrip, or already imported.
+    if not product_name:
+        raise ValueError(
+            "Every imported purchase order must have a product. "
+            f"PO {row_dict.get('PONum')} "
+            f"(line {row_dict.get('Line')}) has no product."
+        )
+
+    if vendor_id is None:
+        raise ValueError(
+            "Every imported purchase order must have a vendor. "
+            f"PO {row_dict.get('PONum')} "
+            f"(line {row_dict.get('Line')}) has no vendor."
+        )
+
+    try:
+        vendor_id = int(vendor_id)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "The resolved vendor ID is invalid."
+        ) from error
+
+    if vendor_id <= 0:
+        raise ValueError(
+            "The resolved vendor ID is invalid."
+        )
+
+    return product_name, vendor_id
+
+
+def import_pending(file_path, resolve_product_name):
+    """
+    Import purchase orders in one transaction.
+
+    resolve_product_name must return:
+
+        {
+            "ProductName": <existing product name>,
+            "VendorID": <ProductVendorDetails.id>,
+        }
+
+    It may return SKIP_ORDER to ignore the source row.
+
+    Returning None or raising an exception rolls back the import.
     """
     path = Path(file_path)
 
     if not path.exists():
-        raise ValueError(f"File not found: {file_path}")
+        raise ValueError(
+            f"File not found: {file_path}"
+        )
 
     headers, rows = _read_source_rows(file_path)
     cleaned_rows = _clean_rows(headers, rows)
@@ -460,7 +624,10 @@ def import_pending(file_path: str):
 
     initialize_pending_tables()
 
-    imported_at = datetime.now().isoformat(timespec="seconds")
+    imported_at = datetime.now().isoformat(
+        timespec="seconds"
+    )
+
 
     quoted_columns = ", ".join(
         f'"{name}"'
@@ -475,15 +642,15 @@ def import_pending(file_path: str):
     insert_sql = f"""
         INSERT INTO Pending (
             ImportId,
-            {quoted_columns},
-            Status,
-            ImportedAt
+            "ProductName",
+            "VendorID",
+            {quoted_columns}
         )
         VALUES (
             ?,
-            {placeholders},
             ?,
-            ?
+            ?,
+            {placeholders}
         )
     """
 
@@ -501,7 +668,8 @@ def import_pending(file_path: str):
         if existing_import is not None:
             raise ValueError(
                 "This purchase-order file has already been imported. "
-                f"Existing import ID: {existing_import['ImportId']} "
+                f"Existing import ID: "
+                f"{existing_import['ImportId']} "
                 f"({existing_import['SourceFile']})."
             )
 
@@ -522,27 +690,56 @@ def import_pending(file_path: str):
         )
 
         import_id = cursor.lastrowid
+        inserted_ids = []
 
-        conn.executemany(
-            insert_sql,
-            (
+        for row in cleaned_rows:
+            row_dict = dict(
+                zip(SOURCE_COLUMNS, row)
+            )
+
+            resolved = resolve_product_name(
+                row=row_dict,
+                conn=conn,
+            )
+
+            if resolved == SKIP_ORDER:
+                continue
+
+            if resolved is None:
+                raise ValueError(
+                    "The purchase-order import was cancelled."
+                )
+
+            product_name, vendor_id = (
+                _validate_resolved_row(
+                    resolved,
+                    row_dict,
+                )
+            )
+
+            row_cursor = conn.execute(
+                insert_sql,
                 (
                     import_id,
+                    product_name,
+                    vendor_id,
                     *row,
-                    STATUS_WAITING,
-                    imported_at,
-                )
-                for row in cleaned_rows
-            ),
-        )
+                ),
+            )
 
-    return import_id
+            inserted_ids.append(
+                row_cursor.lastrowid
+            )
+
+        if not inserted_ids:
+            raise ValueError(
+                "No purchase-order rows were imported."
+            )
+
+    return import_id, inserted_ids
 
 
 def get_import_history():
-    """
-    Return unique import IDs, newest first.
-    """
     initialize_pending_tables()
 
     with _connect() as conn:
@@ -560,12 +757,57 @@ def get_import_history():
     ]
 
 
-def undo_import(import_id):
-    """
-    Delete all pending rows created by an import.
-    """
+def get_rows_for_import(import_id):
     if import_id is None:
-        raise ValueError("No import_id was provided.")
+        return []
+
+    initialize_pending_tables()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM Pending
+            WHERE ImportId = ?
+            ORDER BY Id ASC
+            """,
+            (import_id,),
+        ).fetchall()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
+
+
+def get_pending_ids_for_import(import_id):
+    if import_id is None:
+        return []
+
+    initialize_pending_tables()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT Id
+            FROM Pending
+            WHERE ImportId = ?
+            ORDER BY Id ASC
+            """,
+            (import_id,),
+        ).fetchall()
+
+    return [
+        row["Id"]
+        for row in rows
+    ]
+
+
+def undo_import(import_id):
+    if import_id is None:
+        raise ValueError(
+            "No import_id was provided."
+        )
 
     with _connect() as conn:
         conn.execute(
@@ -586,16 +828,6 @@ def undo_import(import_id):
 
 
 def get_row(pending_id):
-    """
-    Return one Pending row as a dictionary.
-
-    Returns:
-        dict:
-            A dictionary containing the complete database row.
-
-        None:
-            When no matching row exists.
-    """
     if pending_id is None:
         return None
 
@@ -616,9 +848,6 @@ def get_row(pending_id):
 
 
 def get_active_pending():
-    """
-    Return pending orders that are still waiting to be received.
-    """
     initialize_pending_tables()
 
     with _connect() as conn:
@@ -626,10 +855,8 @@ def get_active_pending():
             """
             SELECT *
             FROM Pending
-            WHERE Status = ?
             ORDER BY Id DESC
-            """,
-            (STATUS_WAITING,),
+            """
         ).fetchall()
 
     return [
@@ -639,9 +866,6 @@ def get_active_pending():
 
 
 def get_waiting_purchase_orders():
-    """
-    Return all purchase orders waiting to be received.
-    """
     initialize_pending_tables()
 
     with _connect() as conn:
@@ -649,16 +873,16 @@ def get_waiting_purchase_orders():
             """
             SELECT
                 Id,
-                PONum,
+                "ProductName",
+                "PONum",
+                "OrdQty",
                 "Line",
                 SupplierName,
                 ItemDescrip,
-                OrdQty
+                VendorID
             FROM Pending
-            WHERE Status = ?
             ORDER BY Id DESC
-            """,
-            (STATUS_WAITING,),
+            """
         ).fetchall()
 
     return [
@@ -670,10 +894,6 @@ def get_waiting_purchase_orders():
 def get_waiting_purchase_orders_by_description(
     item_description,
 ):
-    """
-    Return waiting purchase orders whose ItemDescrip matches the
-    supplied product description.
-    """
     if not item_description:
         return []
 
@@ -684,12 +904,13 @@ def get_waiting_purchase_orders_by_description(
             """
             SELECT
                 Id,
-                PONum,
+                "ProductName",
+                "PONum",
+                "OrdQty",
                 "Line",
                 PODate,
                 SupplierName,
                 ItemDescrip,
-                OrdQty,
                 UnitPrice,
                 Curr,
                 UOM,
@@ -697,17 +918,82 @@ def get_waiting_purchase_orders_by_description(
                 ReqNum,
                 Buyer,
                 Location,
-                Dept
+                Dept,
+                VendorID
             FROM Pending
-            WHERE Status = ?
-              AND TRIM(ItemDescrip) =
+            WHERE TRIM(ItemDescrip) =
                   TRIM(?) COLLATE NOCASE
             ORDER BY Id DESC
             """,
-            (
-                STATUS_WAITING,
-                item_description,
-            ),
+            (item_description,),
+        ).fetchall()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
+
+def get_pending_receipts():
+    initialize_pending_tables()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                "ProductName",
+                "PONum",
+                "QuantityReceived",
+                "OrdQty",
+                "QtyAwaiting"
+            FROM PendingReceipts
+            ORDER BY
+                "ProductName",
+                "PONum"
+            """
+        ).fetchall()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
+
+def get_awaiting_purchase_orders_by_product_name(
+    product_name,
+):
+    if not product_name:
+        return []
+
+    initialize_pending_tables()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                Id,
+                "ProductName",
+                "PONum",
+                "OrdQty",
+                "QuantityReceived",
+                "QtyAwaiting",
+                "Line",
+                PODate,
+                SupplierName,
+                ItemDescrip,
+                UnitPrice,
+                Curr,
+                UOM,
+                Requestor,
+                ReqNum,
+                Buyer,
+                Location,
+                Dept,
+                VendorID
+            FROM PendingAwaiting
+            WHERE TRIM("ProductName") =
+                  TRIM(?) COLLATE NOCASE
+            ORDER BY Id DESC
+            """,
+            (product_name,),
         ).fetchall()
 
     return [
